@@ -488,6 +488,7 @@ fn games_off(intents: &Intents) {
         tracing::warn!(soccer, autonomous, "mode switch: the games go off first");
     }
     intents.request_laser(false);
+    intents.request_follow(false, follow::Asked::default());
     intents.set_soccer(false, false);
     intents.set_autonomous(false);
 }
@@ -3447,6 +3448,9 @@ async fn control_loop<T: RobotIo>(
                 odom: odometry.position(),
                 yaw: odometry.yaw(),
             };
+            if let Some((active, asked)) = intents.take_follow_request() {
+                follow.set(active, asked);
+            }
             if let Some(drive) = follow.tick(&pose, snapshot.command.head[0], tick_start) {
                 let mut block = drive.state;
                 let client_twist = snapshot.twist_age
@@ -7544,6 +7548,7 @@ fn dispatch(
             // One chaser at a time: a dot and a ball would fight over the legs.
             if p.active {
                 intents.set_soccer(false, false);
+                intents.request_follow(false, follow::Asked::default());
             }
             proto::Response::ok(Some(id), &proto::LaserTrackResult::default())
         }
@@ -7582,6 +7587,7 @@ fn dispatch(
             if intents.reserve(&p.by, hold) {
                 tracing::warn!(by = %p.by, "the robot is reserved");
                 intents.request_laser(false);
+                intents.request_follow(false, follow::Asked::default());
                 if intents.soccer().autonomous {
                     intents.set_soccer(false, false);
                 }
@@ -7612,12 +7618,35 @@ fn dispatch(
             proto::Response::ok(Some(id), &result)
         }
 
+        // Following on or off, as the laser is: nothing to refuse at the door, and the follow block
+        // in `robot.state` says what it is waiting for. One chaser at a time again.
+        proto::Call::RobotFollow(p) => {
+            let target = p.target.map(|target| match target {
+                proto::FollowTarget::Any => robotd_params::FollowTarget::Any,
+                proto::FollowTarget::Duck => robotd_params::FollowTarget::Duck,
+                proto::FollowTarget::Person => robotd_params::FollowTarget::Person,
+            });
+            intents.request_follow(
+                p.active,
+                follow::Asked {
+                    target,
+                    walk: p.walk,
+                },
+            );
+            if p.active {
+                intents.request_laser(false);
+                intents.set_soccer(false, false);
+            }
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
         // Soccer mode, and autonomous soccer on it. Nothing to refuse at the door, for the
         // laser's reason: whether `mediad` answers is a circumstance, and the soccer block in
         // `robot.state` says what it is waiting for. Laser tracking goes off, as above.
         proto::Call::RobotSoccer(p) => {
             if p.active {
                 intents.request_laser(false);
+                intents.request_follow(false, follow::Asked::default());
             }
             intents.set_soccer(p.active, p.autonomous);
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
@@ -9144,6 +9173,11 @@ mod tests {
         assert!(!intents.autonomous(), "so does the duck on its own");
         assert_eq!(intents.take_laser_request(), Some(false), "and the laser");
         assert_eq!(
+            intents.take_follow_request(),
+            Some((false, follow::Asked::default())),
+            "and following"
+        );
+        assert_eq!(
             intents.take_mode_switch(),
             Some(mode_code(Mode::Roller)),
             "the loop is the thing that switches; dispatch only queues it"
@@ -9547,8 +9581,101 @@ mod tests {
         assert_eq!(mode(&intents), None, "the laser switches soccer off");
     }
 
-    /// `robot.reserve`: what the robot plays at by itself ends once, not on each renewal; soccer by
-    /// hand stays; the lease runs out by itself or is given back.
+    /// `robot.follow` is the laser's switch, for following: it queues what was asked for, turns the
+    /// laser and the ball game off, and is turned off by them in turn — one chaser at a time, or
+    /// the follower and the dot fight over the legs. A reservation ends it, as it ends the laser.
+    #[test]
+    fn following_is_switched_like_the_laser_and_one_chaser_at_a_time() {
+        let s = state();
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let follow = |active, target, walk| {
+            proto::Call::RobotFollow(proto::FollowParams {
+                active,
+                target,
+                walk,
+            })
+        };
+        let off = Some((false, follow::Asked::default()));
+
+        intents.set_soccer(true, false);
+        let answer: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            id(),
+            &follow(true, Some(proto::FollowTarget::Person), Some(false)),
+        )
+        .result_as()
+        .unwrap();
+        assert!(answer.accepted);
+        assert_eq!(
+            intents.take_follow_request(),
+            Some((
+                true,
+                follow::Asked {
+                    target: Some(robotd_params::FollowTarget::Person),
+                    walk: Some(false),
+                }
+            ))
+        );
+        assert_eq!(intents.take_follow_request(), None, "an edge, read once");
+        assert_eq!(
+            intents.take_laser_request(),
+            Some(false),
+            "the laser goes off"
+        );
+        assert!(!intents.soccer().active, "and the ball game");
+
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotLaserTrack(proto::LaserTrackParams { active: true }),
+        );
+        assert_eq!(
+            intents.take_follow_request(),
+            off,
+            "the laser turns following off"
+        );
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotSoccer(proto::SoccerParams {
+                active: true,
+                autonomous: false,
+            }),
+        );
+        assert_eq!(intents.take_follow_request(), off, "so does the ball");
+
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &follow(false, Some(proto::FollowTarget::Duck), None),
+        );
+        assert_eq!(intents.take_follow_request(), off, "off asks for nothing");
+
+        // Somebody reserving the robot ends it too, as it ends the laser: the photo sequence must
+        // not have the duck walking after whoever stands in front of the camera.
+        dispatch(&s, &intents, id(), &follow(true, None, None));
+        assert!(matches!(intents.take_follow_request(), Some((true, _))));
+        dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotReserve(proto::ReserveParams {
+                by: "photo".to_owned(),
+                hold_ms: 1_000,
+            }),
+        );
+        assert_eq!(
+            intents.take_follow_request(),
+            off,
+            "a reservation ends following"
+        );
+    }
+
     #[test]
     fn a_reserved_robot_ends_its_games_once() {
         let s = state();

@@ -1166,6 +1166,7 @@ impl Server {
             | Call::RobotObject(_)
             | Call::RobotReserve(_)
             | Call::RobotFetch(_)
+            | Call::RobotFollow(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)

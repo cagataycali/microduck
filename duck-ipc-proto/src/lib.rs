@@ -895,7 +895,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// [`RobotState::ducks`], so a client that knows several ducks can say who is near whom.
 /// [`DuckAround::rssi`] becomes the median of the last few seconds' readings rather than the
 /// latest one. Additive; an older `robotd` sends no id.
-pub const API_VERSION: u32 = 93;
+///
+/// # v94 — following, switched by a client
+///
+/// [`method::ROBOT_FOLLOW`] switches following on or off, and may say for that while what to
+/// follow and whether to walk after it — what `robot.laserTrack` is to `[laser]`. Until now only
+/// an edit to `[follow] enabled` switched it, which a client on the camera's connection cannot
+/// make. An older `robotd` does not know the method, which is how a client tells.
+pub const API_VERSION: u32 = 94;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1289,8 +1296,9 @@ pub mod method {
     /// does. The estimate is [`ROBOT_STATE`]'s `object` block. See [`ObjectAskParams`]. (v79)
     pub const ROBOT_OBJECT: &str = "robot.object";
     /// Have the robot to yourself for a while: what it is playing at ends — an emotion, a fetch, the
-    /// laser, a ball game it plays by itself — and the duck on its own stands aside until the lease is
-    /// given back or runs out. It refuses nobody's commands. See [`ReserveParams`]. (v88)
+    /// laser, following, a ball game it plays by itself — and the duck on its own stands aside
+    /// until the lease is given back or runs out. It refuses nobody's commands. See
+    /// [`ReserveParams`]. (v88)
     pub const ROBOT_RESERVE: &str = "robot.reserve";
     /// Fetch: find the small object on the floor, walk to it on footsteps, place the feet, pick
     /// it up with the grasp skill and check the beak holds it — or, with `stop`, end that now.
@@ -1299,6 +1307,13 @@ pub mod method {
     /// `object` detector model. What it is doing is [`ROBOT_STATE`]'s `fetch` block. See
     /// [`FetchParams`]. (v80)
     pub const ROBOT_FETCH: &str = "robot.fetch";
+    /// Switch following on or off: a duck or a person, with the head always and the legs while
+    /// walking — `[follow]` in `robotd.toml`. Like [`ROBOT_LASER_TRACK`] it does not write the
+    /// file, whose `enabled` stays where following starts at boot. The params may name the target
+    /// and whether to walk for as long as this following lasts; switched off, the file's are back.
+    /// It switches the laser and soccer off: one chaser at a time. [`ROBOT_STATE`]'s `follow`
+    /// block carries what it sees.
+    pub const ROBOT_FOLLOW: &str = "robot.follow";
     /// Write a text onto the next tag touched to the reader: one NDEF text record, as a phone
     /// app writes it, so the tag then reads as that text everywhere — a mode tag, a pairing tag.
     /// The answer comes when a tag has been written and read back, or when none was touched in
@@ -1831,6 +1846,8 @@ pub enum Call {
     /// Fetch the object on the floor, or stop fetching. Discrete; the answer is
     /// [`IntentResult`], and what it is doing is in [`RobotState::fetch`].
     RobotFetch(FetchParams),
+    /// Switch following on or off. Discrete; the answer is [`IntentResult`].
+    RobotFollow(FollowParams),
     /// Soccer mode and autonomous soccer. Discrete; the answer is [`IntentResult`].
     RobotSoccer(SoccerParams),
     /// The duck on its own, on or off. Discrete; the answer is [`IntentResult`].
@@ -2085,6 +2102,7 @@ impl Call {
             Call::RobotObject(_) => method::ROBOT_OBJECT,
             Call::RobotReserve(_) => method::ROBOT_RESERVE,
             Call::RobotFetch(_) => method::ROBOT_FETCH,
+            Call::RobotFollow(_) => method::ROBOT_FOLLOW,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
             Call::NfcHold(_) => method::NFC_HOLD,
@@ -2349,6 +2367,7 @@ impl Call {
             | Call::RobotObject(_)
             | Call::RobotReserve(_)
             | Call::RobotFetch(_)
+            | Call::RobotFollow(_)
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
@@ -2509,6 +2528,7 @@ impl Call {
             Call::RobotObject(p) => encode(p),
             Call::RobotReserve(p) => encode(p),
             Call::RobotFetch(p) => encode(p),
+            Call::RobotFollow(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
             Call::NfcHold(p) => encode(p),
@@ -2628,6 +2648,7 @@ impl Call {
             method::ROBOT_OBJECT => Call::RobotObject(decode(params)?),
             method::ROBOT_RESERVE => Call::RobotReserve(decode(params)?),
             method::ROBOT_FETCH => Call::RobotFetch(decode(params)?),
+            method::ROBOT_FOLLOW => Call::RobotFollow(decode(params)?),
             method::NFC_WRITE => Call::NfcWrite(decode(params)?),
             method::NFC_READ => {
                 let empty = Value::Object(serde_json::Map::new());
@@ -4551,6 +4572,33 @@ pub struct MotionSeen {
     /// reading, and without a sensor to read. (v86)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_ms: Option<f64>,
+}
+
+/// See [`method::ROBOT_FOLLOW`]. (v94)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowParams {
+    /// True switches following on, false off. Idempotent both ways.
+    pub active: bool,
+    /// What to follow while this following lasts. Absent: `[follow] target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<FollowTarget>,
+    /// Walk after it, or only turn the head to it, while this following lasts. Absent:
+    /// `[follow] walk`. The legs move only while the robot is walking either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<bool>,
+}
+
+/// What [`FollowParams::target`] names — the strings `[follow] target` takes. (v94)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowTarget {
+    /// Whichever it finds first, duck or person, and then that one until it is gone.
+    Any,
+    /// Other ducks only.
+    Duck,
+    /// People only.
+    Person,
 }
 
 /// What the follower sees and does, in [`RobotState::follow`]. (v71)
